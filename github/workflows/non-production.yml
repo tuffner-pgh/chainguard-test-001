@@ -1,0 +1,96 @@
+name: Chainguard non-production
+on:
+  workflow_dispatch:
+
+permissions: {}
+env:
+  IMAGE: cgr.dev/chainguard/nginx
+  TAG: latest
+  SCANNER: aquasec/trivy:0.77.0
+
+jobs:
+  inspect:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+      artifact-metadata: write
+    outputs:
+      digest: ${{ steps.pull.outputs.digest }}
+    steps:
+      - name: Resolve and pull Linux amd64 manifest
+        id: pull
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --raw |
+            jq -er '[.manifests[] | select(.platform.os=="linux" and .platform.architecture=="amd64")] |
+              if length==1 then .[0].digest else error("Expected one Linux amd64 manifest") end')
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker pull --platform linux/amd64 "$IMAGE@$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Scanning `$IMAGE@$digest`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Block High and Critical vulnerabilities
+        shell: bash
+        env:
+          DIGEST: ${{ steps.pull.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker save -o "$RUNNER_TEMP/image.tar" "$IMAGE@$DIGEST"
+          docker run --rm -v "$RUNNER_TEMP/image.tar:/image.tar:ro" "$SCANNER" image \
+            --input /image.tar --scanners vuln --format json --severity HIGH,CRITICAL \
+            --exit-code 1 > scan.json
+          jq -e '.Results | length > 0 and all(.[]; (.Vulnerabilities | length) == 0)' scan.json
+          jq -n --arg scanner "$SCANNER" --arg hash "$(sha256sum scan.json | cut -d' ' -f1)" \
+            --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            '{scanner:$scanner,reportSha256:$hash,run:$run,platform:"linux/amd64",
+              severities:["HIGH","CRITICAL"],includeUnfixed:true,result:"pass"}' > predicate.json
+
+      - name: Sign scan evidence
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.pull.outputs.digest }}
+          predicate-type: ${{ github.server_url }}/${{ github.repository }}/attestations/trivy-scan/v1
+          predicate-path: predicate.json
+
+      - name: Preserve available evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            scan.json
+            predicate.json
+          retention-days: 30
+
+  deploy:
+    needs: inspect
+    runs-on: ubuntu-24.04
+    environment: non-production
+    concurrency: non-production
+    permissions: {}
+    steps:
+      - name: Update deployment and verify rollout
+        shell: bash
+        env:
+          KUBE_CONFIG_B64: ${{ secrets.KUBE_CONFIG_B64 }}
+          DEPLOYMENT: ${{ vars.K8S_DEPLOYMENT || 'nginx' }}
+          CONTAINER: ${{ vars.K8S_CONTAINER || 'nginx' }}
+          DIGEST: ${{ needs.inspect.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          umask 077
+          export KUBECONFIG="$(mktemp)"
+          trap 'rm -f "$KUBECONFIG"' EXIT
+          printf '%s' "${KUBE_CONFIG_B64:?Missing environment kubeconfig}" | base64 --decode > "$KUBECONFIG"
+          kubectl -n non-production set image "deployment/$DEPLOYMENT" "$CONTAINER=$IMAGE@$DIGEST"
+          kubectl -n non-production rollout status "deployment/$DEPLOYMENT" --timeout=5m
+          actual=$(kubectl -n non-production get "deployment/$DEPLOYMENT" -o json |
+            jq -er --arg name "$CONTAINER" '.spec.template.spec.containers[] | select(.name==$name).image')
+          [[ "$actual" == "$IMAGE@$DIGEST" ]]
+          echo "Rolled out `$actual` to non-production" >> "$GITHUB_STEP_SUMMARY"
