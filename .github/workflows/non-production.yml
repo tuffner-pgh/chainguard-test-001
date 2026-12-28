@@ -89,8 +89,16 @@ jobs:
           trap 'rm -f "$KUBECONFIG"' EXIT
           printf '%s' "${KUBE_CONFIG_B64:?Missing environment kubeconfig}" | base64 --decode > "$KUBECONFIG"
           kubectl -n non-production set image "deployment/$DEPLOYMENT" "$CONTAINER=$IMAGE@$DIGEST"
+          replicas=$(kubectl -n non-production get "deployment/$DEPLOYMENT" -o jsonpath='{.spec.replicas}')
+          if [[ "$replicas" == 0 ]]; then
+            kubectl -n non-production patch "deployment/$DEPLOYMENT" --type=json -p '[
+              {"op":"test","path":"/spec/replicas","value":0},
+              {"op":"replace","path":"/spec/replicas","value":1}
+            ]'
+          fi
           kubectl -n non-production rollout status "deployment/$DEPLOYMENT" --timeout=5m
           actual=$(kubectl -n non-production get "deployment/$DEPLOYMENT" -o json |
-            jq -er --arg name "$CONTAINER" '.spec.template.spec.containers[] | select(.name==$name).image')
+            jq -er --arg name "$CONTAINER" 'select(.spec.replicas > 0 and .status.availableReplicas > 0) |
+              .spec.template.spec.containers[] | select(.name==$name).image')
           [[ "$actual" == "$IMAGE@$DIGEST" ]]
-          echo "Rolled out `$actual` to non-production" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Rolled out `%s` to non-production\n' "$actual" >> "$GITHUB_STEP_SUMMARY"
