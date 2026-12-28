@@ -1,0 +1,65 @@
+name: Decommission from GKE
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Stop non-production/nginx on cluster-1"
+        type: choice
+        required: true
+        default: Preview
+        options:
+          - Preview
+          - Decommission
+
+permissions: {}
+
+jobs:
+  decommission:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: non-production
+    concurrency: non-production
+    timeout-minutes: 7
+    steps:
+      - name: Scale the original NGINX Deployment to zero
+        shell: bash
+        env:
+          KUBE_CONFIG_B64: ${{ secrets.KUBE_CONFIG_B64 }}
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export KUBECONFIG="$(mktemp)"
+          trap 'rm -f "$KUBECONFIG"' EXIT
+          printf '%s' "${KUBE_CONFIG_B64:?Missing environment kubeconfig}" | base64 --decode > "$KUBECONFIG"
+          # Pin the original Deployment so a replacement with the same name is protected.
+          uid=7ccc725f-c9a3-408e-a98e-f7049f6fae94
+          patch=$(jq -nc --arg uid "$uid" '[
+            {op:"test",path:"/metadata/uid",value:$uid},
+            {op:"replace",path:"/spec/replicas",value:0}
+          ]')
+          target=(kubectl -n non-production)
+          case "$OPERATION" in
+            Preview) flags=(--dry-run=server) ;;
+            Decommission) flags=() ;;
+            *) exit 1 ;;
+          esac
+          "${target[@]}" patch deployment nginx --type=json -p "$patch" "${flags[@]}" -o json |
+            jq -e '.spec.replicas == 0'
+          if [[ "$OPERATION" == Preview ]]; then
+            echo 'Preview passed. No replicas were changed.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          for attempt in {1..60}; do
+            if "${target[@]}" get deployment nginx -o json | jq -e --arg uid "$uid" '
+              .metadata.uid == $uid and .spec.replicas == 0 and
+              .status.observedGeneration == .metadata.generation and
+              (.status.replicas // 0) == 0 and (.status.terminatingReplicas // 0) == 0'; then
+              echo 'non-production/nginx scaled to zero. Deployment and Service retained.' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo 'Timed out waiting for zero replicas.' >&2
+          exit 1
