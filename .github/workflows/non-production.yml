@@ -1,4 +1,4 @@
-name: Chainguard non-production
+name: Chainguard Image Demo on GKE non-production cluster
 on:
   workflow_dispatch:
 
