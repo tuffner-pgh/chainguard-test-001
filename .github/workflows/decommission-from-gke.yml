@@ -1,4 +1,4 @@
-name: Decommission from GKE
+name: Decommission Chainguard Image from GKE Non-Production Cluster
 
 on:
   workflow_dispatch:
